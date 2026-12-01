@@ -1,0 +1,46 @@
+# Input contract from StackRox PR #24361 at 75d725050eefcb4506d78a72a69b48d89241f238.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: retag-pipeline
+spec:
+  params:
+  - default: "-fast"
+    description: Suffix that's appended to generated image tags (both input and output).
+    name: image-tag-suffix
+    type: string
+  tasks:
+  - name: determine-input-image-tag
+    params:
+    - name: MAKEFILE_TARGET
+      value: $(params.input-image-tag-makefile-target)
+    - name: TAG_SUFFIX
+      value: $(params.image-tag-suffix)
+    - name: SOURCE_ARTIFACT
+      value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+    taskRef:
+      params:
+      - name: name
+        value: determine-dependency-image-tag
+      - name: bundle
+        value: quay.io/rhacs-eng/konflux-tasks:latest@sha256:928dcce611bac62309813bdea49d4e2cad999a02e714e61f314096076c725229
+      - name: kind
+        value: task
+      resolver: bundles
+
+    # We only check the input image is ready and otherwise fail the retag pipeline early and with a meaningful error.
+    # This confirms that the image is present and that it has successfully passed its build pipeline.
+  - name: wait-for-image
+    params:
+    - name: IMAGE
+      value: "$(params.input-image-repo):$(tasks.determine-input-image-tag.results.IMAGE_TAG)"
+    taskRef:
+      params:
+      - name: name
+        value: wait-for-image
+      - name: bundle
+        value: quay.io/rhacs-eng/konflux-tasks:latest@sha256:928dcce611bac62309813bdea49d4e2cad999a02e714e61f314096076c725229
+      - name: kind
+        value: task
+      resolver: bundles
+    timeout: 5m

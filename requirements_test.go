@@ -70,10 +70,14 @@ func TestResolveImage(t *testing.T) {
 }
 
 func TestResolveImageOverridesAndUnknownContracts(t *testing.T) {
+	const waitForImageBundlePrefix = `value: wait-for-image
+      - name: bundle
+        value: quay.io/rhacs-eng/konflux-tasks:latest@sha256:`
 	tests := map[string]struct{ path, old, replacement, want, tag string }{
 		"should use the pipeline suffix default":          {".tekton/retag-pipeline.yaml", `default: "-fast"`, `default: "-custom"`, "", "2.39.27-custom"},
 		"should use an explicit empty suffix":             {".tekton/retag-scanner.yaml", "  - name: git-url", "  - name: image-tag-suffix\n    value: ''\n  - name: git-url", "", "2.39.27"},
 		"should fail closed on an unknown task version":   {".tekton/retag-pipeline.yaml", "cc0e455bf2f74a2f5b3dac0a08a6db9dd1586848b6d949c350164aaf6821faa3", strings.Repeat("0", 64), "unsupported pinned task", ""},
+		"should reject an unknown wait-for-image bundle":  {".tekton/retag-pipeline.yaml", waitForImageBundlePrefix + "cc0e455bf2f74a2f5b3dac0a08a6db9dd1586848b6d949c350164aaf6821faa3", waitForImageBundlePrefix + strings.Repeat("0", 64), "unsupported pinned task implementation for wait-for-image", ""},
 		"should fail closed on changed tag generation":    {"Makefile", `@echo "$$(cat SCANNER_VERSION)"`, `@echo other-tag`, "unsupported Makefile recipe", ""},
 		"should fail closed on an unknown target":         {".tekton/retag-scanner.yaml", "value: scanner-tag", "value: new-target", "unsupported input image Makefile target", ""},
 		"should fail closed on changed image wiring":      {".tekton/retag-pipeline.yaml", `value: "$(params.input-image-repo):$(tasks.determine-input-image-tag.results.IMAGE_TAG)"`, `value: "quay.io/other/image:tag"`, "unsupported IMAGE", ""},
@@ -106,6 +110,30 @@ func TestResolveImageWithPR23986Bundle(t *testing.T) {
 	got, err := resolveImage(func(path string) ([]byte, error) { return files[path], nil }, "retag-scanner", "https://github.com/stackrox/stackrox", "head")
 	if err != nil || got.image() != "quay.io/rhacs-eng/release-scanner:2.39.27-fast" {
 		t.Fatalf("got image %q, error %v", got.image(), err)
+	}
+}
+
+func TestResolveImageWithPR24361Bundle(t *testing.T) {
+	const revision = "75d725050eefcb4506d78a72a69b48d89241f238"
+	files := requirementFiles(t)
+	pipeline, err := os.ReadFile("testdata/retag-pipeline-928dcce6.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files[".tekton/retag-pipeline.yaml"] = pipeline
+	files["SCANNER_VERSION"] = []byte("2.39.29\n")
+	for job, want := range map[string]string{
+		"retag-scanner":         "quay.io/rhacs-eng/release-scanner:2.39.29-fast",
+		"retag-scanner-db":      "quay.io/rhacs-eng/release-scanner-db:2.39.29-fast",
+		"retag-scanner-slim":    "quay.io/rhacs-eng/release-scanner-slim:2.39.29-fast",
+		"retag-scanner-db-slim": "quay.io/rhacs-eng/release-scanner-db-slim:2.39.29-fast",
+	} {
+		t.Run(job, func(t *testing.T) {
+			got, err := resolveImage(func(path string) ([]byte, error) { return files[path], nil }, job, "https://github.com/stackrox/stackrox", revision)
+			if err != nil || got.image() != want {
+				t.Fatalf("got image %q with error %v, want %q", got.image(), err, want)
+			}
+		})
 	}
 }
 
