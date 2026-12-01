@@ -312,7 +312,7 @@ func checkCommit(ctx context.Context, c githubClient, checker inputChecker, repo
 			checkURL = fmt.Sprintf("%s/checks?check_run_id=%d", result.URL, check.ID)
 		}
 		eligible := prefixed && slices.Contains(result.Jobs, job)
-		if eligible && check.isPRStartFailure() && check.startFailure.Category == StartFailureGitHubCheckUpdate {
+		if eligible && check.isPRStartFailure() && check.startFailure.Category.requiresPRTrigger() {
 			result.StandalonePRJobs = append(result.StandalonePRJobs, job)
 		}
 		result.Runs = append(result.Runs, Run{Job: job, ID: check.ID, Status: check.Status, Conclusion: check.Conclusion, URL: checkURL, IdentityKnown: check.identityKnown, ImageURL: check.imageURL, ImageDigest: check.imageDigest, Eligible: eligible})

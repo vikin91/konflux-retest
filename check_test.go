@@ -105,6 +105,124 @@ func TestCheckPRRetriesTemporaryAdmissionDenial(t *testing.T) {
 	}
 }
 
+func TestCheckPR24375ResourceQuotaConflict(t *testing.T) {
+	const (
+		repo     = "/repos/stackrox/stackrox"
+		head     = "3f5985e855ee96858f4298068cd29312a30db9ce"
+		branch   = "konflux/mintmaker/release-4.10/lock-file-maintenance-vulnerability"
+		conflict = "Operation cannot be fulfilled on resourcequotas \"konflux\": the object has been modified; please apply your changes to the latest version and try again"
+	)
+	producers := []string{"central-db-on-push", "operator-on-push", "scanner-v4-on-push", "roxctl-on-push"}
+	const bundle = "operator-bundle-on-push"
+	for name, tt := range map[string]struct {
+		staleHead, missingTrigger, quotaExceeded, producersPassed bool
+		wantJobs                                                  []string
+	}{
+		"should retry milestone 1 jobs":                      {wantJobs: producers},
+		"should retry the bundle after milestone 1 passes":   {producersPassed: true, wantJobs: []string{bundle}},
+		"should withhold retries for a stale PR head":        {staleHead: true},
+		"should withhold retries without matching triggers":  {missingTrigger: true},
+		"should withhold retries when the quota is exceeded": {quotaExceeded: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pr := pullRequest{ID: 5578615632, Number: 24375, State: "open"}
+			pr.Head.SHA, pr.Head.Ref = head, branch
+			association := pr
+			if tt.staleHead {
+				association.Head.SHA = "older-head"
+			}
+			checks := successfulChecks()
+			files := make(map[string]string)
+			for job, id := range map[string]int64{
+				"central-db-on-push": 142383366430, bundle: 142383366595,
+				"operator-on-push": 142383366660, "roxctl-on-push": 142383366452,
+				"scanner-v4-on-push": 142383368557,
+			} {
+				check := buildCheck(job, "completed", "failure")
+				check.ID, check.HeadSHA = id, head
+				check.PullRequests = []pullRequest{association}
+				check.Output.Title = "pipelinerun start failure"
+				check.Output.Text = "Tekton Controller has reported this error: ```" + conflict + "``` "
+				if tt.quotaExceeded {
+					check.Output.Text = `pipelineruns.tekton.dev is forbidden: exceeded quota: konflux`
+				}
+				checks = append(checks, check)
+				if tt.producersPassed && job != bundle {
+					success := buildCheck(job, "completed", "success")
+					success.ID = id + 100000
+					checks = append(checks, success)
+				}
+				command := "/konflux-retest " + job
+				if tt.missingTrigger {
+					command = "/konflux-retest another-job"
+				}
+				path := ".tekton/" + strings.TrimSuffix(job, "-on-push") + "-build.yaml"
+				files[path] = fmt.Sprintf("apiVersion: tekton.dev/v1\nkind: PipelineRun\nmetadata:\n  name: %s\n  annotations:\n    pipelinesascode.tekton.dev/on-comment: %q\n", job, command)
+			}
+			config := Config{
+				VerifyRunIdentity: true,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					var payload any
+					switch r.URL.Path {
+					case repo + "/pulls/24375":
+						payload = pr
+					case repo + "/commits/" + head + "/check-runs":
+						payload = map[string][]checkRun{"check_runs": checks}
+					default:
+						path, ok := strings.CutPrefix(r.URL.Path, repo+"/contents/")
+						if !ok || r.URL.Query().Get("ref") != head || files[path] == "" {
+							t.Fatalf("unexpected manifest request: %s", r.URL)
+						}
+						payload = map[string]string{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(files[path]))}
+					}
+					body, err := json.Marshal(payload)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+				})},
+			}
+			client, checker := config.clients()
+			client.identity = func(_ context.Context, check checkRun, _, _ string, _ string, _ int) (runObservation, error) {
+				if check.Output.Title != "" {
+					t.Errorf("unexpected PipelineRun lookup for creation failure %d", check.ID)
+				}
+				return runObservation{matches: true}, nil
+			}
+			result, err := checkPR(t.Context(), client, checker, "stackrox/stackrox", pr.Number)
+			wantAction := ActionWait
+			if len(tt.wantJobs) > 0 {
+				wantAction = ActionRetest
+			}
+			if err != nil || result.Action != wantAction || !slices.Equal(result.Jobs, tt.wantJobs) {
+				t.Fatalf("action=%v jobs=%v err=%v, want action=%v jobs=%v", result.Action, result.Jobs, err, wantAction, tt.wantJobs)
+			}
+			var wantComments []string
+			for _, job := range tt.wantJobs {
+				wantComments = append(wantComments, "/konflux-retest "+job)
+			}
+			if comments := PRPostingComments(result); !slices.Equal(comments, wantComments) {
+				t.Errorf("comments=%q, want %q", comments, wantComments)
+			}
+			wantCategory, wantPR := StartFailureResourceQuotaConflict, pr.Number
+			if tt.staleHead || tt.quotaExceeded {
+				wantPR = 0
+			}
+			if tt.quotaExceeded {
+				wantCategory = StartFailureOther
+			}
+			if len(result.StartFailures) != len(producers)+1 {
+				t.Fatalf("expected creation failures for all five jobs, got %v", result.StartFailures)
+			}
+			for _, failure := range result.StartFailures {
+				if failure.Category != wantCategory || failure.PRNumber != wantPR {
+					t.Errorf("failure=%+v, want category=%v PR=%d", failure, wantCategory, wantPR)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckPRUsesOptionalIntegrations(t *testing.T) {
 	for name, tt := range map[string]struct {
 		pullReason  string

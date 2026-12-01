@@ -28,3 +28,13 @@ Retry a cataloged PR job when Konflux reports that the
 `deny-pipelinerun-create` admission policy temporarily disabled PipelineRun
 creation and GitHub associates the check with exactly that open PR and its
 current head. Apply the normal milestone order and input checks.
+
+## Concurrent ResourceQuota update blocks creation
+
+Retry a cataloged job when its latest applicable check reports that Kubernetes
+rejected a stale update to a `ResourceQuota` during PipelineRun creation. Require
+an exact PR and head match and verify `/konflux-retest <job>` at that head.
+Apply the normal milestone order and input checks. Post each command in its own
+comment so a trigger that matches the entire comment can fire.
+
+[StackRox PR #24375 example](https://github.com/stackrox/stackrox/pull/24375/checks?check_run_id=142383366430)

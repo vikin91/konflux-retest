@@ -38,6 +38,8 @@ const (
 	StartFailureAdmissionPolicy StartFailureCategory = "admission_policy"
 	// StartFailureGitHubCheckUpdate indicates a GitHub 404 while marking a check in progress.
 	StartFailureGitHubCheckUpdate StartFailureCategory = "github_check_update"
+	// StartFailureResourceQuotaConflict indicates a concurrent update to a ResourceQuota during creation.
+	StartFailureResourceQuotaConflict StartFailureCategory = "resource_quota_conflict"
 	// StartFailureOther indicates a creation failure outside the recognized categories.
 	StartFailureOther StartFailureCategory = "other"
 )
@@ -45,7 +47,12 @@ const (
 var (
 	admissionPolicyRejection  = regexp.MustCompile(`(?i)\b(?:validating)?admission[ -]?policy\b[^\r\n]*\b(denied|rejected|forbids?|forbidden)\b|\b(denied|rejected|forbidden)\b[^\r\n]*\b(?:by|because of)\s+(?:an?\s+)?(?:validating)?admission[ -]?policy\b`)
 	githubCheckUpdateNotFound = regexp.MustCompile(`cannot use the API on the provider platform to create a in_progress status:\s+PATCH https://api\.github\.com/repos/[^/\s]+/[^/\s]+/check-runs/[1-9][0-9]*: 404 Not Found\b`)
+	resourceQuotaConflict     = regexp.MustCompile(`\bOperation cannot be fulfilled on resourcequotas "[a-z0-9][a-z0-9.-]*": the object has been modified; please apply your changes to the latest version and try again\b`)
 )
+
+func (category StartFailureCategory) requiresPRTrigger() bool {
+	return category == StartFailureGitHubCheckUpdate || category == StartFailureResourceQuotaConflict
+}
 
 func (c githubClient) startFailures(ctx context.Context, checks []checkRun, repo, sourceRepo string, result Result) ([]StartFailure, []string) {
 	var failedChecks []*checkRun
@@ -74,7 +81,7 @@ func (c githubClient) startFailures(ctx context.Context, checks []checkRun, repo
 	var failures []StartFailure
 	for _, check := range failedChecks {
 		failure := check.startFailure
-		if failure.Category == StartFailureGitHubCheckUpdate && failure.PRNumber > 0 {
+		if failure.PRNumber > 0 && failure.Category.requiresPRTrigger() {
 			check.retryPRStartFailure = slices.Contains(verified, failure.Job)
 		}
 		failures = append(failures, *failure)
@@ -96,6 +103,9 @@ func pipelineRunStartFailure(check checkRun) *StartFailure {
 	} else if githubCheckUpdateNotFound.MatchString(check.Output.Text) || githubCheckUpdateNotFound.MatchString(check.Output.Summary) {
 		category = StartFailureGitHubCheckUpdate
 		reason = "GitHub returned 404 while Konflux marked the check in progress."
+	} else if resourceQuotaConflict.MatchString(check.Output.Text) || resourceQuotaConflict.MatchString(check.Output.Summary) {
+		category = StartFailureResourceQuotaConflict
+		reason = "A concurrent ResourceQuota update blocked PipelineRun creation."
 	}
 	return &StartFailure{
 		CheckID: check.ID, Job: strings.TrimPrefix(check.Name, checkPrefix),
@@ -114,11 +124,10 @@ func (check checkRun) matchesPRStartFailure(result Result) bool {
 	if pr.ID != result.prID || pr.Number != result.prNumber || pr.Head.SHA != result.SHA || pr.Head.Ref != result.prHeadRef {
 		return false
 	}
-	switch check.startFailure.Category {
-	case StartFailureGitHubCheckUpdate:
+	if check.startFailure.Category.requiresPRTrigger() {
 		return true
-	case StartFailureAdmissionPolicy:
-	default:
+	}
+	if check.startFailure.Category != StartFailureAdmissionPolicy {
 		return false
 	}
 	for _, output := range []string{check.Output.Text, check.Output.Summary} {
