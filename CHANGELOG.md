@@ -4,6 +4,16 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-01
+
+### Added
+
+1. `Result.StartFailures` reports concurrent ResourceQuota update conflicts as `StartFailureResourceQuotaConflict`. The PR planner can suggest a retry after verifying the PR head and comment trigger.
+
+### Fixed
+
+1. Retag input validation accepts the `928dcce6` Konflux task bundle pinned by StackRox 4.10, 4.11, and 5.0.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added
@@ -61,6 +71,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 1. PipelineRun identity errors identify affected jobs and report failures from both the live API and the archive when both lookups fail.
 2. Tekton Results lookups use a supported page size and leave time for the archive when the live lookup stalls.
 
+[0.6.0]: https://github.com/vikin91/konflux-retest/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/vikin91/konflux-retest/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/vikin91/konflux-retest/compare/v0.3.0...v0.4.0
 [0.2.0]: https://github.com/vikin91/konflux-retest/compare/v0.1.0...v0.2.0
