@@ -70,10 +70,15 @@ func (c githubClient) startFailures(ctx context.Context, checks []checkRun, repo
 			continue
 		}
 		failure.PRNumber = result.prNumber
-		if failure.Category == StartFailureAdmissionPolicy {
+		switch {
+		case failure.Category == StartFailureAdmissionPolicy:
 			check.retryPRStartFailure = true
-		} else if strings.HasPrefix(check.Name, checkPrefix) && knownJob(failure.Job, stages) {
-			jobs[failure.Job] = struct{}{}
+		case failure.Category.requiresPRTrigger() && strings.HasPrefix(check.Name, checkPrefix) && knownJob(failure.Job, stages):
+			if c.verifyCommentTriggers {
+				check.retryPRStartFailure = true
+			} else {
+				jobs[failure.Job] = struct{}{}
+			}
 		}
 	}
 
@@ -81,7 +86,7 @@ func (c githubClient) startFailures(ctx context.Context, checks []checkRun, repo
 	var failures []StartFailure
 	for _, check := range failedChecks {
 		failure := check.startFailure
-		if failure.PRNumber > 0 && failure.Category.requiresPRTrigger() {
+		if !c.verifyCommentTriggers && failure.PRNumber > 0 && failure.Category.requiresPRTrigger() {
 			check.retryPRStartFailure = slices.Contains(verified, failure.Job)
 		}
 		failures = append(failures, *failure)

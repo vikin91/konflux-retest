@@ -14,7 +14,7 @@ It checks retag input images before suggesting those retries. It does not diagno
 
 ## Does this post anything in my name?
 
-By default, the CLI prints the `/konflux-retest` and `/retest` commands for eligible failures and verified missing PR builds. Add `--post` to post those same commands using your configured GitHub login. The CLI normally batches PR commands in one comment. Recovered GitHub check update failures and tag commands each get a separate comment. The report includes the posted comment links.
+By default, the CLI prints verified `/konflux-retest` and `/retest` commands for eligible failed or missing builds. Add `--post` to post those commands using your configured GitHub login. The CLI batches PR commands when the triggers accept a shared comment. Whole-comment PR triggers, recovered GitHub check update failures, and tag commands use separate comments. The report includes the posted comment links.
 
 The read-only library returns eligible jobs and the assessed commit SHA. It also formats PR comment bodies for the CLI and Go callers. The CLI hands comments to its internal writer only with `--post`.
 
@@ -54,7 +54,7 @@ func checkBuild(ctx context.Context, token string) (konfluxretest.Result, error)
 }
 ```
 
-Both functions require a full `OWNER/REPO` name and accept a context for cancellation. `Result` contains the link, resolved commit SHA, tag when resolved, next action, retry job names, explanatory message, and warnings. `Config.VerifyMissingPRTriggers` enables read-only verification of missing PR builds, reported separately in `Result.MissingPRJobs`. An error can accompany a partial result: unaffected jobs remain eligible, while jobs whose inputs could not be verified are withheld. Inspect both the result and the error.
+Both functions require a full `OWNER/REPO` name and accept a context for cancellation. `Result` contains the link, resolved commit SHA, tag when resolved, next action, retry job names, explanatory message, and warnings. Set `Config.VerifyCommentTriggers` to use the CLI's read-only trigger verification. Eligible missing builds appear in `Result.MissingJobs`. A partial result can include unaffected jobs alongside an error. Inspect both the result and the error.
 
 Use `errors.Is(err, konfluxretest.ErrCheckRateLimit)` to check for a GitHub or
 registry rate limit. Test each category independently because one error can
@@ -193,7 +193,7 @@ Show help, including authentication and the embedded milestones:
 
 `--repo stackrox` means `stackrox/stackrox`. Other short names use the `stackrox` owner; an explicit `OWNER/REPO` is also accepted. The `stackrox/scanner`, `stackrox/collector`, and `stackrox/fact` repositories use their own job catalogs; other repositories use the StackRox catalog. Choose either `--prs` or `--tags` and put other flags before the list. Both lists accept spaces or commas and process duplicate entries once.
 
-Every PR report follows this format on stdout. `Next action` is `Retest`, `Start missing builds`, `Investigate missing images`, `Wait`, or `None`. Warnings appear once under `Warnings:`. Argument and startup errors use stderr. No authentication banner is printed.
+PR and tag reports use the same format on stdout. `Next action` is `Retest`, `Start missing builds`, `Blocked`, `Investigate missing images`, `Wait`, or `None`. Warnings appear under `Warnings:`. Argument and startup errors use stderr.
 
 ```text
 ---
@@ -294,10 +294,11 @@ The policy catalog in `planner.go` recognizes both `Red Hat Konflux / SCENARIO` 
 
 1. Resolve the PR head or tag to a commit SHA and query all pages of Konflux checks. Examine each job's newest attempts first and use the newest run verified for the requested PR or tag. A newer attempt with unknown origin can withhold that job's retry.
 2. Check input readiness for candidate `retag-collector`, `retag-fact`, and Scanner V2 retags as described below. Suggest completed checks with conclusions `failure`, `timed_out`, `cancelled`, `stale`, or `startup_failure` in the earliest unfinished milestone. Include failed independent `checks` at the same time. Jobs within a milestone can run in parallel.
-3. Require every applicable predecessor in earlier milestones to have completed successfully before suggesting downstream jobs. Pending, missing, skipped, neutral, and action-required checks still block later milestones. For a missing PR build in the first unfinished milestone, the CLI looks for its PipelineRun at the PR head and verifies that its `on-comment` pattern matches the command. This uses `.tekton/<component>-build.yaml` for `*-on-push` jobs and `.tekton/<job>.yaml` for retags and custom snapshots. A check with unresolved identity or a trigger with path or label filters withholds the start hint. Missing retags also require ready inputs.
-4. Never retry policy checks automatically. Their failures may need CVE remediation or an upstream build fix.
-5. Warn on every unknown Konflux check, even if successful. Use only checks from the Red Hat Konflux GitHub App (ID `296509`). Unknown unfinished checks block milestones 2 and 3; they never become copyable commands.
-6. Skip closed or merged PRs. Continue processing other PRs or tags after an API, registry-access, network, or requirement-resolution error, but exit with status 1. Invalid command-line arguments exit with status 2. Warnings and blocked milestones alone do not make the command fail.
+3. Require every applicable predecessor in earlier milestones to have completed successfully before suggesting downstream jobs. In the first unfinished milestone, a missing job becomes a candidate to start and a queued or running job calls for waiting. Missing retags also require ready inputs.
+4. Verify each start or retry against the named PipelineRun in `.tekton` at the PR head or tagged commit. PR commands must match the `on-comment` pattern. The CLI withholds PR commands when path or label filters prevent verification. Named tag retests target the PipelineRun by name, including for its first run. If a necessary trigger is absent or cannot be verified, the report names the blocker.
+5. Never retry policy checks automatically. Their failures may need CVE remediation or an upstream build fix.
+6. Warn on every unknown Konflux check, even if successful. Use only checks from the Red Hat Konflux GitHub App (ID `296509`). Unknown unfinished checks block milestones 2 and 3.
+7. Skip closed or merged PRs. Continue processing other PRs or tags after an API, registry-access, network, or requirement-resolution error and exit with status 1. Invalid command-line arguments exit with status 2. Warnings and blocked milestones alone do not make the command fail.
 
 Non-retag suggestions remain status-based. Outside the supported `wait-for-image` messages, the tool cannot distinguish a transient build failure from a reproducible code or configuration error. Repeated failures need investigation.
 

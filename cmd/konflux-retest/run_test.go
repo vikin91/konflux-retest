@@ -22,6 +22,40 @@ func fixtureKonfluxToken(context.Context, string) (string, error) {
 	return "test-konflux-token", nil
 }
 
+func triggerFixture(t *testing.T, r *http.Request, repoPath, sha string, files map[string]string) (int, string) {
+	t.Helper()
+	switch r.URL.Path {
+	case repoPath + "/git/trees/" + sha:
+		return http.StatusOK, `{"tree":[{"path":".tekton","type":"tree","sha":"tekton-tree"}]}`
+	case repoPath + "/git/trees/tekton-tree":
+		if r.URL.Query().Get("recursive") != "1" {
+			t.Fatalf("expected recursive tree request: %s", r.URL)
+		}
+		entries := make([]map[string]string, 0, len(files))
+		for path := range files {
+			entries = append(entries, map[string]string{"path": path, "type": "blob"})
+		}
+		data, err := json.Marshal(map[string]any{"tree": entries})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return http.StatusOK, string(data)
+	}
+	path, ok := strings.CutPrefix(r.URL.Path, repoPath+"/contents/.tekton/")
+	if !ok || r.URL.Query().Get("ref") != sha {
+		t.Fatalf("unexpected request: %s", r.URL)
+	}
+	body, ok := files[path]
+	if !ok {
+		t.Fatalf("unexpected manifest path: %s", path)
+	}
+	return http.StatusOK, fmt.Sprintf(`{"encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(body)))
+}
+
+func triggerManifest(job, pattern string) string {
+	return fmt.Sprintf("apiVersion: tekton.dev/v1\nkind: PipelineRun\nmetadata:\n  name: %s\n  annotations:\n    pipelinesascode.tekton.dev/on-comment: %q\n", job, pattern)
+}
+
 func TestRunPrintsVersion(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
@@ -57,7 +91,7 @@ func TestRunContinuesAfterLookupFailure(t *testing.T) {
 		"should continue with the next tag": {
 			args:  []string{"--repo", "stackrox/scanner", "--tags", "missing", "v1"},
 			first: "/repos/stackrox/scanner/commits/refs/tags/missing", second: "/repos/stackrox/scanner/commits/refs/tags/v1",
-			body: `{"sha":"head"}`, want: "https://github.com/stackrox/scanner/commit/head\nTag: v1\n\nNext action: Wait",
+			body: `{"sha":"head"}`, want: "https://github.com/stackrox/scanner/commit/head\nTag: v1\n\nNext action: Blocked",
 		},
 	}
 	for name, tt := range tests {
@@ -74,6 +108,8 @@ func TestRunContinuesAfterLookupFailure(t *testing.T) {
 				case tt.second:
 				case "/repos/stackrox/scanner/commits/head/check-runs":
 					body = `{"check_runs":[]}`
+				case "/repos/stackrox/scanner/git/trees/head":
+					body = `{"tree":[]}`
 				default:
 					t.Fatalf("unexpected request: %s", r.URL)
 				}
@@ -96,6 +132,7 @@ func TestRunCollectorPR(t *testing.T) {
 	transport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = transport })
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		status := http.StatusOK
 		var body string
 		switch r.URL.Path {
 		case "/repos/stackrox/collector/pulls/4307":
@@ -105,9 +142,11 @@ func TestRunCollectorPR(t *testing.T) {
 		case "/apis/tekton.dev/v1/namespaces/builds/pipelineruns/collector":
 			body = `{"metadata":{"name":"collector","namespace":"builds","annotations":{"pipelinesascode.tekton.dev/check-run-id":"1","pipelinesascode.tekton.dev/sha":"head","pipelinesascode.tekton.dev/repo-url":"https://github.com/stackrox/collector","pipelinesascode.tekton.dev/event-type":"pull_request","pipelinesascode.tekton.dev/branch":"master","pipelinesascode.tekton.dev/pull-request":"4307"}}}`
 		default:
-			t.Fatalf("unexpected request: %s", r.URL)
+			status, body = triggerFixture(t, r, "/repos/stackrox/collector", "head", map[string]string{
+				"collector-build.yaml": triggerManifest("collector-on-push", "/konflux-retest collector-on-push"),
+			})
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	var out, diagnostics strings.Builder
 	code := run(t.Context(), []string{"--repo", "collector", "--prs", "4307"}, &out, &diagnostics, konfluxretest.Config{KonfluxToken: fixtureKonfluxToken})
@@ -122,6 +161,7 @@ func TestRunFactTag(t *testing.T) {
 	const sha = "7826bed24314e774deb43ae5db1e7b30b1eda796"
 	tests := map[string]struct {
 		repo, status, conclusion, ref, want string
+		hasTrigger, incompleteTree          bool
 	}{
 		"should wait only for the running FACT build": {
 			repo: "stackrox/fact", status: "in_progress", ref: "refs/tags/0.3.12",
@@ -129,11 +169,29 @@ func TestRunFactTag(t *testing.T) {
 		},
 		"should retry the failed FACT build using the short repository name": {
 			repo: "fact", status: "completed", conclusion: "failure", ref: "refs/tags/0.3.12",
-			want: "Next action: Retest\nPost each command below as a separate GitHub comment.\n/retest fact-on-push tag:0.3.12\n\nWarnings:\nNone.\n",
+			hasTrigger: true,
+			want:       "Next action: Retest\nPost each command below as a separate GitHub comment.\n/retest fact-on-push tag:0.3.12\n\nWarnings:\nNone.\n",
 		},
-		"should withhold a branch failure on the same commit": {
+		"should start a missing tag build when the same commit has a branch failure": {
 			repo: "stackrox/fact", status: "completed", conclusion: "failure", ref: "refs/heads/main",
-			want: "Next action: Wait\nNo verified build checks match the requested tag or PR.\n\nWarnings:\nNone.\n",
+			hasTrigger: true,
+			want:       "Next action: Start missing builds\nPost each command below as a separate GitHub comment.\n/retest fact-on-push tag:0.3.12\n\nWarnings:\nNone.\n",
+		},
+		"should start a missing tag build with an empty check inventory": {
+			repo: "stackrox/fact", hasTrigger: true,
+			want: "Next action: Start missing builds\nPost each command below as a separate GitHub comment.\n/retest fact-on-push tag:0.3.12\n\nWarnings:\nNone.\n",
+		},
+		"should report a missing PipelineRun definition for a missing build": {
+			repo: "stackrox/fact",
+			want: "Next action: Blocked\nfact-on-push: no matching PipelineRun definition in .tekton at the requested commit\n\nWarnings:\nNone.\n",
+		},
+		"should withhold a failed build retry if its PipelineRun cannot be found": {
+			repo: "stackrox/fact", status: "completed", conclusion: "failure", ref: "refs/tags/0.3.12",
+			want: "Next action: Blocked\nfact-on-push: no matching PipelineRun definition in .tekton at the requested commit\n\nWarnings:\nNone.\n",
+		},
+		"should distinguish an incomplete trigger lookup from an absent definition": {
+			repo: "stackrox/fact", incompleteTree: true,
+			want: "Next action: Blocked\nfact-on-push: could not verify PipelineRun definitions in .tekton: GitHub returned an incomplete Git tree\n\nWarnings:\nNone.\n",
 		},
 		"should preserve a successful FACT build": {
 			repo: "stackrox/fact", status: "completed", conclusion: "success", ref: "refs/tags/0.3.12",
@@ -145,23 +203,43 @@ func TestRunFactTag(t *testing.T) {
 			transport := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = transport })
 			http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				status := http.StatusOK
 				var body string
 				switch r.URL.Path {
 				case "/repos/stackrox/fact/commits/refs/tags/0.3.12":
 					body = `{"sha":"` + sha + `"}`
 				case "/repos/stackrox/fact/commits/" + sha + "/check-runs":
 					body = `{"check_runs":[{"id":1,"app":{"id":296509},"name":"Red Hat Konflux / fact-on-push","details_url":"https://konflux-ui.apps.example.openshiftapps.com/ns/builds/pipelinerun/fact","status":"` + tt.status + `","conclusion":"` + tt.conclusion + `"},{"id":2,"app":{"id":296509},"name":"Red Hat Konflux / acs-conforma-dev-4-11 / fact-4-11","status":"completed","conclusion":"cancelled"}]}`
+					if tt.status == "" {
+						body = `{"check_runs":[]}`
+					}
 				case "/apis/tekton.dev/v1/namespaces/builds/pipelineruns/fact":
 					body = `{"metadata":{"name":"fact","namespace":"builds","annotations":{"pipelinesascode.tekton.dev/check-run-id":"1","pipelinesascode.tekton.dev/sha":"` + sha + `","pipelinesascode.tekton.dev/repo-url":"https://github.com/stackrox/fact","pipelinesascode.tekton.dev/event-type":"push","pipelinesascode.tekton.dev/branch":"` + tt.ref + `"}}}`
 				default:
-					t.Fatalf("unexpected request: %s", r.URL)
+					if tt.status == "in_progress" || tt.conclusion == "success" {
+						t.Fatalf("unexpected request for a non-candidate: %s", r.URL)
+					}
+					files := map[string]string{
+						"other-build.yaml": triggerManifest("other-on-push", ""),
+					}
+					if tt.hasTrigger {
+						files["builds/release.yml"] = strings.Replace(triggerManifest("fact-on-push", ""), "name: fact-on-push", "generateName: fact-on-push-", 1)
+					}
+					status, body = triggerFixture(t, r, "/repos/stackrox/fact", sha, files)
+					if tt.incompleteTree && r.URL.Path == "/repos/stackrox/fact/git/trees/tekton-tree" {
+						body = `{"tree":[],"truncated":true}`
+					}
 				}
-				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
 			var out, diagnostics strings.Builder
 			code := run(t.Context(), []string{"--repo", tt.repo, "--tags", "0.3.12"}, &out, &diagnostics, konfluxretest.Config{KonfluxToken: fixtureKonfluxToken})
 			want := "---\nhttps://github.com/stackrox/fact/commit/" + sha + "\nTag: 0.3.12\n\n" + tt.want
-			if code != 0 || diagnostics.Len() != 0 || out.String() != want {
+			wantCode := 0
+			if tt.incompleteTree {
+				wantCode = 1
+			}
+			if code != wantCode || diagnostics.Len() != 0 || out.String() != want {
 				t.Fatalf("code=%d stderr=%q output=%q; want %q", code, diagnostics.String(), out.String(), want)
 			}
 		})
@@ -171,22 +249,24 @@ func TestRunFactTag(t *testing.T) {
 func TestRunCommentPosting(t *testing.T) {
 	t.Setenv("GH_TOKEN", "test-token")
 	const (
-		repoPath  = "/repos/stackrox/scanner"
-		sha       = "6938eeab2b7ba5235bc4c710d56e742aab6ac52f"
-		otherSHA  = "7826bed24314e774deb43ae5db1e7b30b1eda796"
-		tag       = "release/v1"
-		prLink    = "https://github.com/stackrox/scanner/pull/42#issuecomment-"
-		tagLink   = "https://github.com/stackrox/scanner/commit/" + sha + "#commitcomment-"
-		prCommand = "/konflux-retest scanner-on-push"
-		prSecond  = "/konflux-retest scanner-slim-on-push"
-		prMissing = "/konflux-retest scanner-db-on-push"
-		prBatch   = prCommand + "\n" + prSecond
-		tagOne    = "/retest scanner-on-push tag:" + tag
-		tagTwo    = "/retest scanner-slim-on-push tag:" + tag
+		repoPath   = "/repos/stackrox/scanner"
+		sha        = "6938eeab2b7ba5235bc4c710d56e742aab6ac52f"
+		otherSHA   = "7826bed24314e774deb43ae5db1e7b30b1eda796"
+		tag        = "release/v1"
+		prLink     = "https://github.com/stackrox/scanner/pull/42#issuecomment-"
+		tagLink    = "https://github.com/stackrox/scanner/commit/" + sha + "#commitcomment-"
+		prCommand  = "/konflux-retest scanner-on-push"
+		prSecond   = "/konflux-retest scanner-slim-on-push"
+		prMissing  = "/konflux-retest scanner-db-on-push"
+		prBatch    = prCommand + "\n" + prSecond
+		tagOne     = "/retest scanner-on-push tag:" + tag
+		tagTwo     = "/retest scanner-slim-on-push tag:" + tag
+		tagMissing = "/retest scanner-db-on-push tag:" + tag
 	)
 	tests := map[string]struct {
 		tag, post, stale, closed, noRetries bool
 		showMissing, checkUpdate, noTrigger bool
+		anchoredMissing                     bool
 		wantPosts                           []string
 		wantReads, timeoutAt                int
 		wantOut, wantError                  string
@@ -195,7 +275,7 @@ func TestRunCommentPosting(t *testing.T) {
 		"should print tag commands by default": {tag: true, wantReads: 1, wantOut: "\n" + tagOne + "\n" + tagTwo + "\n"},
 		"should post one multiline PR comment": {post: true, wantReads: 2, wantPosts: []string{prBatch}, wantOut: "Posted " + prLink + "1\n\nWarnings:"},
 		"should print a retry after a GitHub check update 404": {
-			checkUpdate: true, wantReads: 1, wantOut: "Post each retest command as a separate GitHub comment.\n" + prBatch + "\n",
+			checkUpdate: true, wantReads: 1, wantOut: "Post each command as a separate GitHub comment.\n" + prBatch + "\n",
 		},
 		"should post the recovered retry as a whole comment": {
 			checkUpdate: true, post: true, wantReads: 2, wantPosts: []string{prCommand, prSecond}, wantOut: "Posted " + prLink + "1\nPosted " + prLink + "2\n",
@@ -207,13 +287,21 @@ func TestRunCommentPosting(t *testing.T) {
 		"should withhold comments on a changed PR":     {post: true, stale: true, wantReads: 2, wantError: "PR closed or its head changed"},
 		"should withhold comments on a closed PR":      {post: true, closed: true, wantReads: 2, wantError: "PR closed or its head changed"},
 		"should withhold comments on a moved tag":      {tag: true, post: true, stale: true, wantReads: 2, wantError: "tag points to a different commit"},
-		"should skip posting with no eligible jobs":    {post: true, noRetries: true, wantReads: 1, wantOut: "Next action: Wait"},
+		"should skip posting with no eligible jobs":    {post: true, noRetries: true, wantReads: 1, wantOut: "Next action: Blocked"},
 		"should report a tag timeout without retrying": {tag: true, post: true, timeoutAt: 2, wantReads: 2, wantPosts: []string{tagOne, tagTwo}, wantOut: "Posted " + tagLink + "1\n", wantError: `1 of 2 comment links confirmed: "` + tagTwo + `": GitHub request failed and the comment may have been posted`},
 		"should report a PR batch timeout once":        {post: true, timeoutAt: 1, wantReads: 2, wantPosts: []string{prBatch}, wantOut: "No comments confirmed.", wantError: "0 of 1 comment links confirmed"},
 		"should print commands for missing builds":     {showMissing: true, noRetries: true, wantReads: 1, wantOut: "Next action: Start missing builds\n" + prMissing + "\n"},
 		"should print retries and missing builds":      {showMissing: true, wantReads: 1, wantOut: "\n" + prCommand + "\n" + prSecond + "\n\nStart missing builds:\n" + prMissing + "\n"},
 		"should post missing builds with --post":       {post: true, showMissing: true, noRetries: true, wantReads: 2, wantPosts: []string{prMissing}, wantOut: "Next action: Start missing builds\nPosted " + prLink + "1\n"},
 		"should batch retries and missing builds":      {post: true, showMissing: true, wantReads: 2, wantPosts: []string{prBatch + "\n" + prMissing}, wantOut: "Posted " + prLink + "1\n\nWarnings:"},
+		"should isolate a missing PR build that matches a whole comment": {
+			post: true, showMissing: true, anchoredMissing: true, wantReads: 2, wantPosts: []string{prCommand, prSecond, prMissing},
+			wantOut: "Posted " + prLink + "3\n",
+		},
+		"should post the first run for a tag using its named retest command": {
+			tag: true, post: true, showMissing: true, noRetries: true, wantReads: 2, wantPosts: []string{tagMissing},
+			wantOut: "Next action: Start missing builds\nPosted " + tagLink + "1\n",
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -233,6 +321,25 @@ func TestRunCommentPosting(t *testing.T) {
 
 			var posts []string
 			reads := 0
+			files := make(map[string]string)
+			if !tt.noRetries {
+				files["scanner-build.yaml"] = triggerManifest("scanner-on-push", prCommand)
+				pattern := prSecond
+				switch {
+				case tt.noTrigger:
+					pattern = ""
+				case tt.checkUpdate:
+					pattern = "^" + prSecond + "$"
+				}
+				files["scanner-slim-build.yaml"] = triggerManifest("scanner-slim-on-push", pattern)
+			}
+			if tt.showMissing {
+				pattern := prMissing
+				if tt.anchoredMissing {
+					pattern = "^" + pattern + "$"
+				}
+				files["scanner-db-build.yaml"] = triggerManifest("scanner-db-on-push", pattern)
+			}
 			httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				path := r.URL.EscapedPath()
 				if r.URL.Host == "api.github.com" && r.Header.Get("Authorization") != "Bearer test-token" {
@@ -280,19 +387,8 @@ func TestRunCommentPosting(t *testing.T) {
 							{"id":2,"app":{"id":296509},"name":"Red Hat Konflux / scanner-slim-on-push","head_sha":%q,"status":"completed","conclusion":"failure",
 							 "pull_requests":[{"id":123,"number":42,"head":{"sha":%q,"ref":"topic"}}],"output":{"title":"pipelinerun start failure","text":%q}}]}`, sha, sha, github404)
 					}
-				case r.Method == http.MethodGet && strings.HasPrefix(path, repoPath+"/contents/.tekton/"):
-					if tt.tag || r.URL.Query().Get("ref") != sha {
-						t.Fatalf("unexpected PipelineRun lookup: %s", r.URL)
-					}
-					if tt.checkUpdate && !tt.noTrigger && path == repoPath+"/contents/.tekton/scanner-slim-build.yaml" {
-						manifest := "apiVersion: tekton.dev/v1\nkind: PipelineRun\nmetadata:\n  name: scanner-slim-on-push\n  annotations:\n    pipelinesascode.tekton.dev/on-comment: '^" + prSecond + "$'\n"
-						body = fmt.Sprintf(`{"encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(manifest)))
-					} else if tt.showMissing && path == repoPath+"/contents/.tekton/scanner-db-build.yaml" {
-						manifest := "apiVersion: tekton.dev/v1\nkind: PipelineRun\nmetadata:\n  name: scanner-db-on-push\n  annotations:\n    pipelinesascode.tekton.dev/on-comment: '^" + prMissing + "$'\n"
-						body = fmt.Sprintf(`{"encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(manifest)))
-					} else {
-						status = http.StatusNotFound
-					}
+				case r.Method == http.MethodGet && (strings.HasPrefix(path, repoPath+"/git/trees/") || strings.HasPrefix(path, repoPath+"/contents/.tekton/")):
+					status, body = triggerFixture(t, r, repoPath, sha, files)
 				case r.Method == http.MethodGet && strings.HasPrefix(path, "/apis/tekton.dev/v1/namespaces/builds/pipelineruns/"):
 					name := strings.TrimPrefix(path, "/apis/tekton.dev/v1/namespaces/builds/pipelineruns/")
 					id := "1"

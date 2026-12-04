@@ -22,6 +22,7 @@ type (
 	githubClient struct {
 		verifyIdentity          bool
 		verifyMissingPRTriggers bool
+		verifyCommentTriggers   bool
 		identity                func(context.Context, checkRun, string, string, string, int) (runObservation, error)
 		baseURL                 string
 		token                   string
@@ -73,7 +74,11 @@ func (c githubClient) file(ctx context.Context, repo, sha, path string) ([]byte,
 		Encoding string `json:"encoding"`
 		Content  string `json:"content"`
 	}
-	if err := c.get(ctx, fmt.Sprintf("/repos/%s/contents/%s?ref=%s", repo, path, url.QueryEscape(sha)), &response); err != nil {
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	if err := c.get(ctx, fmt.Sprintf("/repos/%s/contents/%s?ref=%s", repo, strings.Join(parts, "/"), url.QueryEscape(sha)), &response); err != nil {
 		return nil, fmt.Errorf("read %s at commit %s: %w", path, sha, err)
 	}
 	if response.Encoding != "base64" {
@@ -144,7 +149,7 @@ func (c githubClient) checks(ctx context.Context, repo, sha string) ([]checkRun,
 		if err := c.get(ctx, path, &response); err != nil {
 			return nil, err
 		}
-		if c.verifyMissingPRTriggers && response.CheckRuns == nil {
+		if (c.verifyMissingPRTriggers || c.verifyCommentTriggers) && response.CheckRuns == nil {
 			return nil, errors.New("GitHub response is missing the check run inventory")
 		}
 		checks = append(checks, response.CheckRuns...)

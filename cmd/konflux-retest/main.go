@@ -65,7 +65,7 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer, config 
 		return 1
 	}
 	config.VerifyRunIdentity = true
-	config.VerifyMissingPRTriggers = true
+	config.VerifyCommentTriggers = true
 	config.GitHubToken = token
 	config.QuayUsername = os.Getenv("QUAY_USERNAME")
 	config.QuayPassword = os.Getenv("QUAY_PASSWORD")
@@ -81,7 +81,7 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer, config 
 		if checkErr != nil {
 			code = 1
 		}
-		output := commentReport{retries: retryComments(result), starts: prComments(result.MissingPRJobs)}
+		output := commentReport{retries: buildComments(result.Tag, result.Jobs), starts: buildComments(result.Tag, result.MissingJobs)}
 		if writer == nil || len(output.retries)+len(output.starts) == 0 {
 			printResult(out, result, output)
 			return
@@ -157,12 +157,12 @@ Description:
 
 Prints ---, the PR or tagged commit link, Next action, and Warnings on stdout.
 Argument, setup, and posting errors go to stderr.
-Shows eligible failures and verified missing PR builds in the earliest unfinished
+Shows eligible failures and verified missing builds in the earliest unfinished
 milestone. Re-run this command after those builds pass to get the next milestone.
 By default, commands are printed for manual posting. Use --post before
---prs or --tags to post them and print the comment links. PR commands normally
-share one comment. Recovered GitHub check update failures and tag commands
-each get a separate comment.
+--prs or --tags to post them and print the comment links. PR commands can
+share a comment when their triggers match it. Tag commands each get a
+separate comment.
 The configured GitHub login must be able to comment.
 Choose either --prs or --tags, and put other flags before the list.
 Duplicate PR numbers or tag names are processed once.

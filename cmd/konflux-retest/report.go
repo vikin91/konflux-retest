@@ -12,21 +12,14 @@ type commentReport struct {
 	posted                 bool
 }
 
-func retryComments(result konfluxretest.Result) []string {
-	if result.Tag == "" {
-		return prComments(result.Jobs)
-	}
-	comments := make([]string, 0, len(result.Jobs))
-	for _, job := range result.Jobs {
-		comments = append(comments, "/retest "+job+" tag:"+result.Tag)
-	}
-	return comments
-}
-
-func prComments(jobs []string) []string {
+func buildComments(tag string, jobs []string) []string {
 	comments := make([]string, 0, len(jobs))
 	for _, job := range jobs {
-		comments = append(comments, "/konflux-retest "+job)
+		if tag == "" {
+			comments = append(comments, "/konflux-retest "+job)
+		} else {
+			comments = append(comments, "/retest "+job+" tag:"+tag)
+		}
 	}
 	return comments
 }
@@ -36,13 +29,8 @@ func printResult(out io.Writer, result konfluxretest.Result, comments commentRep
 	if result.Tag != "" {
 		fmt.Fprintf(out, "Tag: %s\n", result.Tag)
 	}
-	startOnly := result.Action == konfluxretest.ActionWait && len(result.MissingPRJobs) > 0
-	if startOnly {
-		fmt.Fprintln(out, "\nNext action: Start missing builds")
-	} else {
-		fmt.Fprintf(out, "\nNext action: %s\n", result.Action)
-	}
-	if len(result.Jobs) == 0 && !startOnly {
+	fmt.Fprintf(out, "\nNext action: %s\n", result.Action)
+	if result.Message != "" {
 		fmt.Fprintln(out, result.Message)
 	}
 	if comments.posted {
@@ -53,15 +41,15 @@ func printResult(out io.Writer, result konfluxretest.Result, comments commentRep
 			fmt.Fprintln(out, "Posted", link)
 		}
 	} else {
-		if len(comments.retries) > 0 && result.Tag != "" {
+		if result.Tag != "" && len(comments.retries)+len(comments.starts) > 0 {
 			fmt.Fprintln(out, "Post each command below as a separate GitHub comment.")
 		} else if len(result.StandalonePRJobs) > 0 {
-			fmt.Fprintln(out, "Post each retest command as a separate GitHub comment.")
+			fmt.Fprintln(out, "Post each command as a separate GitHub comment.")
 		}
 		for _, command := range comments.retries {
 			fmt.Fprintln(out, command)
 		}
-		if len(comments.starts) > 0 && !startOnly {
+		if len(comments.starts) > 0 && result.Action != konfluxretest.ActionStartMissingBuilds {
 			fmt.Fprintln(out, "\nStart missing builds:")
 		}
 		for _, command := range comments.starts {

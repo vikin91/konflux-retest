@@ -25,9 +25,12 @@ type (
 		VerifyRunIdentity bool
 		// VerifyMissingPRTriggers enables read-only discovery of starts for missing PR builds.
 		VerifyMissingPRTriggers bool
-		GitHubToken             string
-		QuayUsername            string
-		QuayPassword            string
+		// VerifyCommentTriggers enables missing builds and verifies run identity and
+		// the PipelineRun trigger before suggesting a command for either ref type.
+		VerifyCommentTriggers bool
+		GitHubToken           string
+		QuayUsername          string
+		QuayPassword          string
 
 		// GitHubBaseURL overrides the API base for CheckPR and CheckTag. Empty uses https://api.github.com.
 		// Use an absolute HTTP or HTTPS URL without user info, a query, or a fragment.
@@ -67,7 +70,9 @@ type (
 		// MissingPRJobs lists missing builds with a verified PR comment trigger and ready inputs.
 		// These builds still block downstream milestones until they pass.
 		MissingPRJobs []string
-		// StandalonePRJobs lists eligible PR retries verified against a single-command comment.
+		// MissingJobs lists builds that can be started when VerifyCommentTriggers is enabled.
+		MissingJobs []string
+		// StandalonePRJobs lists eligible PR builds that need a single-command comment.
 		StandalonePRJobs []string
 		// Runs exposes the latest scoped job observations. A newer unscoped
 		// creation failure can withhold a retry while the verified run remains visible.
@@ -108,6 +113,10 @@ const (
 	ActionRetest Action = "Retest"
 	// ActionWait indicates that checks or input readiness must be resolved first.
 	ActionWait Action = "Wait"
+	// ActionStartMissingBuilds indicates that MissingJobs can be started now.
+	ActionStartMissingBuilds Action = "Start missing builds"
+	// ActionBlocked indicates that a job needs a trigger or the trigger could not be verified.
+	ActionBlocked Action = "Blocked"
 	// ActionInvestigateMissingImages indicates confirmed or log-inferred missing inputs.
 	ActionInvestigateMissingImages Action = "Investigate missing images"
 )
@@ -165,10 +174,11 @@ func (config Config) clients() (githubClient, inputChecker) {
 		baseURL = "https://api.github.com"
 	}
 	client := githubClient{
-		verifyIdentity: config.VerifyRunIdentity,
-		baseURL:        strings.TrimRight(baseURL, "/"),
-		token:          config.GitHubToken,
-		http:           &httpClient,
+		verifyIdentity:        config.VerifyRunIdentity || config.VerifyCommentTriggers,
+		verifyCommentTriggers: config.VerifyCommentTriggers,
+		baseURL:               strings.TrimRight(baseURL, "/"),
+		token:                 config.GitHubToken,
+		http:                  &httpClient,
 	}
 	checker := inputChecker{
 		registry: registryClient{
@@ -266,21 +276,38 @@ func checkCommit(ctx context.Context, c githubClient, checker inputChecker, repo
 	}
 	plan := planRetries(repo, checks, nil)
 	var candidates, triggerWarnings []string
-	if c.verifyMissingPRTriggers && result.prNumber > 0 && len(plan.missingJobs) > 0 {
+	var verified verifiedCommands
+	retries := plan.jobs
+	if c.verifyCommentTriggers {
+		verified = c.verifyCommands(ctx, sourceRepo, result, plan)
+		retries, candidates = verified.retries, verified.starts
+	} else if c.verifyMissingPRTriggers && result.prNumber > 0 && len(plan.missingJobs) > 0 {
 		candidates, triggerWarnings = c.verifyPRTriggers(ctx, sourceRepo, result.SHA, plan.missingJobs)
 	}
-	unavailable, warnings, inputErr := checkRetagInputs(ctx, c, checker, repo, sourceRepo, &result, checks, slices.Concat(plan.jobs, candidates))
+	unavailable, warnings, inputErr := checkRetagInputs(ctx, c, checker, repo, sourceRepo, &result, checks, slices.Concat(retries, candidates))
 	if len(unavailable) > 0 {
 		plan = planRetries(repo, checks, unavailable)
 	}
+	if c.verifyCommentTriggers {
+		plan.jobs = slices.DeleteFunc(plan.jobs, func(job string) bool { return !slices.Contains(retries, job) })
+	}
 	for _, job := range candidates {
 		if reason := unavailable[job]; reason != "" {
-			triggerWarnings = append(triggerWarnings, fmt.Sprintf("cannot start missing build %s: %s.", job, reason))
+			if c.verifyCommentTriggers {
+				plan.waits = append(plan.waits, job+": "+reason+".")
+			} else {
+				triggerWarnings = append(triggerWarnings, fmt.Sprintf("cannot start missing build %s: %s.", job, reason))
+			}
 			continue
 		}
-		result.MissingPRJobs = append(result.MissingPRJobs, job)
+		if c.verifyCommentTriggers {
+			result.MissingJobs = append(result.MissingJobs, job)
+		}
+		if result.prNumber > 0 {
+			result.MissingPRJobs = append(result.MissingPRJobs, job)
+		}
 	}
-	if len(checks) == 0 {
+	if len(checks) == 0 && !c.verifyCommentTriggers {
 		result.Action = ActionWait
 		result.Message = noVerifiedBuild
 		if !hasGitHubChecks {
@@ -289,10 +316,20 @@ func checkCommit(ctx context.Context, c githubClient, checker inputChecker, repo
 		result.Warnings = slices.Concat(startWarnings, triggerWarnings, warnings)
 		return result, inputErr
 	}
-	if c.verifyIdentity && !plan.hasScopedBuild {
+	if len(checks) == 0 {
+		plan.messages = nil
+	}
+	if c.verifyIdentity && !plan.hasScopedBuild && len(result.MissingJobs) == 0 && len(verified.blockers) == 0 {
 		plan.noRetryAction = "Wait: " + noVerifiedBuild
 	}
 	result = resultFromPlan(result, plan, slices.Concat(identityWarnings, startWarnings, warnings, triggerWarnings))
+	if result.Action != ActionRetest && len(result.MissingJobs) > 0 {
+		result.Action, result.Message = ActionStartMissingBuilds, ""
+	} else if (result.Action == ActionWait || result.Action == ActionNone) && len(verified.blockers) > 0 {
+		result.Action, result.Message = ActionBlocked, strings.Join(verified.blockers, "\n")
+		verified.blockers = nil
+	}
+	result.Warnings = append(result.Warnings, verified.blockers...)
 	latest := map[string]checkRun{}
 	for _, check := range checks {
 		if isKonflux(check) && check.ID > latest[check.Name].ID {
@@ -317,7 +354,10 @@ func checkCommit(ctx context.Context, c githubClient, checker inputChecker, repo
 		}
 		result.Runs = append(result.Runs, Run{Job: job, ID: check.ID, Status: check.Status, Conclusion: check.Conclusion, URL: checkURL, IdentityKnown: check.identityKnown, ImageURL: check.imageURL, ImageDigest: check.imageDigest, Eligible: eligible})
 	}
-	return result, errors.Join(identityErr, inputErr)
+	if result.prNumber > 0 && c.verifyCommentTriggers {
+		result.StandalonePRJobs = standalonePRJobs(result, verified.prPatterns)
+	}
+	return result, errors.Join(identityErr, inputErr, verified.err)
 }
 
 func failedResult(result Result, err error) (Result, error) {
