@@ -183,11 +183,11 @@ func TestRunFactTag(t *testing.T) {
 		},
 		"should report a missing PipelineRun definition for a missing build": {
 			repo: "stackrox/fact",
-			want: "Next action: Blocked\nfact-on-push: no matching PipelineRun definition in .tekton at the requested commit\n\nWarnings:\nNone.\n",
+			want: "Next action: Blocked\nfact-on-push (missing): a retest cannot start this job because the exact commit has no matching PipelineRun definition in .tekton.\n\nWarnings:\nNone.\n",
 		},
 		"should withhold a failed build retry if its PipelineRun cannot be found": {
 			repo: "stackrox/fact", status: "completed", conclusion: "failure", ref: "refs/tags/0.3.12",
-			want: "Next action: Blocked\nfact-on-push: no matching PipelineRun definition in .tekton at the requested commit\n\nWarnings:\nNone.\n",
+			want: "Next action: Blocked\nfact-on-push: a retest cannot start this job because the exact commit has no matching PipelineRun definition in .tekton.\n\nWarnings:\nNone.\n",
 		},
 		"should distinguish an incomplete trigger lookup from an absent definition": {
 			repo: "stackrox/fact", incompleteTree: true,

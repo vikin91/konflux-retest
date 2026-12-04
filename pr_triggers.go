@@ -53,15 +53,19 @@ func (c githubClient) verifyCommands(ctx context.Context, repo string, result Re
 	if lookupErr != nil {
 		triggerErrors = append(triggerErrors, lookupErr)
 	}
-	verify := func(jobs []string) []string {
+	verify := func(jobs []string, missing bool) []string {
 		var verified []string
 		for _, job := range jobs {
+			label := job
 			var reason string
 			switch matches := definitions[job]; {
 			case lookupErr != nil:
 				reason = "could not verify PipelineRun definitions in .tekton: " + lookupErr.Error()
 			case len(matches) == 0:
-				reason = "no matching PipelineRun definition in .tekton at the requested commit"
+				if missing {
+					label += " (missing)"
+				}
+				reason = "a retest cannot start this job because the exact commit has no matching PipelineRun definition in .tekton."
 			case len(matches) > 1:
 				reason = "multiple matching PipelineRun definitions in .tekton at the requested commit"
 			case result.Tag == "":
@@ -76,14 +80,14 @@ func (c githubClient) verifyCommands(ctx context.Context, repo string, result Re
 				}
 			}
 			if reason != "" {
-				commands.blockers = append(commands.blockers, job+": "+reason)
+				commands.blockers = append(commands.blockers, label+": "+reason)
 				continue
 			}
 			verified = append(verified, job)
 		}
 		return verified
 	}
-	commands.retries, commands.starts = verify(plan.jobs), verify(plan.missingJobs)
+	commands.retries, commands.starts = verify(plan.jobs, false), verify(plan.missingJobs, true)
 	commands.err = errors.Join(triggerErrors...)
 	return commands
 }
