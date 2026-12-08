@@ -18,6 +18,7 @@ import (
 type (
 	runObservation struct {
 		matches               bool
+		unavailable           bool
 		imageURL, imageDigest string
 	}
 	// runOriginError identifies readable PipelineRun metadata with insufficient scope evidence.
@@ -91,6 +92,8 @@ func (c *konfluxClient) runIdentity(ctx context.Context, check checkRun, repo, s
 	cancel()
 	if err != nil {
 		apiErr := err
+		liveStatus, liveOK := errors.AsType[konfluxStatusError](apiErr)
+		liveMissing := liveOK && liveStatus.status == http.StatusNotFound
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return runObservation{}, fmt.Errorf("PipelineRun identity lookup stopped before archive fallback: API: %w; caller: %w", apiErr, ctxErr)
 		}
@@ -99,12 +102,13 @@ func (c *konfluxClient) runIdentity(ctx context.Context, check checkRun, repo, s
 		data, err = c.get(ctx, address, token)
 		if err != nil {
 			cause := fmt.Errorf("PipelineRun identity unavailable in API and archive: API: %w; archive: %w", apiErr, err)
-			liveStatus, liveOK := errors.AsType[konfluxStatusError](apiErr)
 			archiveStatus, archiveOK := errors.AsType[konfluxStatusError](err)
-			if liveOK && liveStatus.status == http.StatusNotFound && archiveOK && archiveStatus.status == http.StatusNotFound {
+			archiveMissing := archiveOK && archiveStatus.status == http.StatusNotFound
+			if liveMissing && archiveMissing {
 				cause = classify(ErrCheckIdentity, cause)
 			}
-			return runObservation{}, cause
+			archiveUnavailable := archiveOK && archiveStatus.status >= http.StatusInternalServerError
+			return runObservation{unavailable: liveMissing && (archiveMissing || archiveUnavailable)}, cause
 		}
 		var response struct {
 			Records []archivedRun `json:"records"`
@@ -114,7 +118,8 @@ func (c *konfluxClient) runIdentity(ctx context.Context, check checkRun, repo, s
 			return runObservation{}, classify(ErrCheckIdentity, fmt.Errorf("API: %w; could not decode PipelineRun archive response", apiErr))
 		}
 		if len(response.Records) == 0 || response.Next != "" {
-			return runObservation{}, classify(ErrCheckIdentity, fmt.Errorf("ambiguous archived PipelineRun identity: records=%d, more_pages=%t; API: %w", len(response.Records), response.Next != "", apiErr))
+			unavailable := liveMissing && len(response.Records) == 0 && response.Next == ""
+			return runObservation{unavailable: unavailable}, classify(ErrCheckIdentity, fmt.Errorf("ambiguous archived PipelineRun identity: records=%d, more_pages=%t; API: %w", len(response.Records), response.Next != "", apiErr))
 		}
 		data, err = selectArchivedRun(response.Records, parts[1], parts[3], check.ID)
 		if err != nil {

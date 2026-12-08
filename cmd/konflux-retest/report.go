@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	konfluxretest "github.com/vikin91/konflux-retest"
 )
@@ -32,6 +33,15 @@ func printResult(out io.Writer, result konfluxretest.Result, comments commentRep
 	fmt.Fprintf(out, "\nNext action: %s\n", result.Action)
 	if result.Message != "" {
 		fmt.Fprintln(out, result.Message)
+	}
+	var githubSuccesses []string
+	for _, run := range result.Runs {
+		if run.GitHubSuccess {
+			githubSuccesses = append(githubSuccesses, run.Job)
+		}
+	}
+	if len(githubSuccesses) > 0 {
+		fmt.Fprintf(out, "GitHub checks passed: %s.\n", strings.Join(githubSuccesses, ", "))
 	}
 	if comments.posted {
 		if len(comments.links) == 0 {

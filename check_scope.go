@@ -64,7 +64,9 @@ func (c githubClient) scopeChecks(ctx context.Context, checks []checkRun, repo s
 			scoped = append(scoped, found.run)
 		}
 		for _, issue := range found.issues {
-			warnings = append(warnings, "identity unknown: "+issue.Err.Error())
+			if !found.run.githubSuccess || found.run.ID != issue.CheckRunID {
+				warnings = append(warnings, "identity unknown: "+issue.Err.Error())
+			}
 			if issue.Severity == DiagnosticError {
 				lookupErrors = append(lookupErrors, issue.Err)
 			}
@@ -102,8 +104,9 @@ func (c githubClient) scopeJob(ctx context.Context, checks []checkRun, repo stri
 			if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrCheckNetwork) {
 				err = classify(ErrCheckNetwork, err)
 			}
+			check.githubSuccess = observed.unavailable && scoped.run.startFailure == nil && passed(check) && check.matchesSinglePR(result)
 			severity := DiagnosticError
-			if _, unknownOrigin := errors.AsType[runOriginError](err); unknownOrigin {
+			if _, unknownOrigin := errors.AsType[runOriginError](err); unknownOrigin || check.githubSuccess {
 				severity = DiagnosticWarning
 			}
 			scoped.issues = append(scoped.issues, CheckDiagnostic{
@@ -111,7 +114,9 @@ func (c githubClient) scopeJob(ctx context.Context, checks []checkRun, repo stri
 				Err: fmt.Errorf("check %q (run %d, URL %q): %w", check.Name, check.ID, reportURL(check.DetailsURL), err),
 			})
 			if scoped.run.startFailure == nil {
-				check.Status, check.Conclusion = "unknown", ""
+				if !check.githubSuccess {
+					check.Status, check.Conclusion = "unknown", ""
+				}
 				scoped.run = check
 				return scoped
 			}

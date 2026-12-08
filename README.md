@@ -353,7 +353,12 @@ link when available, identity confidence, and planner eligibility.
 `Result.Advisories` exposes commit-scoped Conforma failures, including optional
 development scenarios. These findings do not emit policy retries.
 
-The CLI requires verified run identity. For library calls, set
+The CLI requires verified PipelineRun identity for retry planning. When the live
+run is missing and Tekton Results is missing or unavailable, the CLI can still
+report a successful GitHub check associated with exactly the requested PR and
+its current head. The lookup failure remains in `Result.Diagnostics`.
+
+For library calls, set
 `Config.VerifyRunIdentity` to use the same requirement. It checks the
 repository, SHA, check ID, and PR number or full tag ref in the original
 PipelineRun annotations. Supply `KonfluxToken` for the cluster API or Tekton

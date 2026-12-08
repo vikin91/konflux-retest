@@ -94,6 +94,8 @@ type (
 		Status, Conclusion, URL string
 		// IdentityKnown indicates that PipelineRun evidence matches the requested PR or tag.
 		IdentityKnown bool
+		// GitHubSuccess indicates a successful PR check whose PipelineRun could not be retrieved.
+		GitHubSuccess bool
 		Eligible      bool
 		// ImageURL and ImageDigest contain a validated image reference and SHA-256 digest from a verified run.
 		ImageURL, ImageDigest string
@@ -352,7 +354,7 @@ func checkCommit(ctx context.Context, c githubClient, checker inputChecker, repo
 		if eligible && check.isPRStartFailure() && check.startFailure.Category.requiresPRTrigger() {
 			result.StandalonePRJobs = append(result.StandalonePRJobs, job)
 		}
-		result.Runs = append(result.Runs, Run{Job: job, ID: check.ID, Status: check.Status, Conclusion: check.Conclusion, URL: checkURL, IdentityKnown: check.identityKnown, ImageURL: check.imageURL, ImageDigest: check.imageDigest, Eligible: eligible})
+		result.Runs = append(result.Runs, Run{Job: job, ID: check.ID, Status: check.Status, Conclusion: check.Conclusion, URL: checkURL, IdentityKnown: check.identityKnown, GitHubSuccess: check.githubSuccess, ImageURL: check.imageURL, ImageDigest: check.imageDigest, Eligible: eligible})
 	}
 	if result.prNumber > 0 && c.verifyCommentTriggers {
 		result.StandalonePRJobs = standalonePRJobs(result, verified.prPatterns)

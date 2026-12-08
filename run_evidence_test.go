@@ -126,6 +126,63 @@ func TestStrictIdentityPreservesMatchingRunsAndPartialResults(t *testing.T) {
 	}
 }
 
+func TestGitHubSuccessRequiresAnExactPRAndUnavailablePipelineRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prCount    int
+		sha        string
+		conclusion string
+		missing    bool
+		want       bool
+	}{
+		"should show a successful check for the current PR head": {1, "head", "success", true, true},
+		"should withhold when GitHub lists no PR":                {0, "head", "success", true, false},
+		"should withhold when GitHub lists multiple PRs":         {2, "head", "success", true, false},
+		"should withhold when GitHub lists a stale head":         {1, "old", "success", true, false},
+		"should withhold a failed check":                         {1, "head", "failure", true, false},
+		"should withhold when identity validation fails":         {1, "head", "success", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := Result{SHA: "head", prNumber: 42, prID: 123, prHeadRef: "topic"}
+			association := pullRequest{ID: result.prID, Number: result.prNumber}
+			association.Head.SHA, association.Head.Ref = tc.sha, result.prHeadRef
+			check := buildCheck("retag-fact", "completed", tc.conclusion)
+			check.ID, check.HeadSHA = 10, result.SHA
+			check.PullRequests = slices.Repeat([]pullRequest{association}, tc.prCount)
+			lookupErr := errors.New("PipelineRun lookup failed")
+			client := githubClient{identity: func(context.Context, checkRun, string, string, string, int) (runObservation, error) {
+				return runObservation{unavailable: tc.missing}, lookupErr
+			}}
+			scoped, warnings, err := client.scopeChecks(t.Context(), []checkRun{check}, "stackrox/stackrox", &result)
+			if len(scoped) != 1 || scoped[0].identityKnown || scoped[0].githubSuccess != tc.want || passed(scoped[0]) || retryable(scoped[0]) {
+				t.Fatalf("unexpected scoped checks: %+v", scoped)
+			}
+			if !tc.want {
+				if len(warnings) != 1 || !errors.Is(err, lookupErr) || scoped[0].Status != "unknown" {
+					t.Fatalf("warnings=%v error=%v check=%+v", warnings, err, scoped[0])
+				}
+				return
+			}
+			if len(warnings) != 0 || err != nil || len(result.Diagnostics) != 1 ||
+				result.Diagnostics[0].Severity != DiagnosticWarning || !errors.Is(result.Diagnostics[0].Err, lookupErr) ||
+				scoped[0].Status != "completed" || scoped[0].Conclusion != "success" {
+				t.Fatalf("warnings=%v error=%v check=%+v diagnostics=%+v", warnings, err, scoped[0], result.Diagnostics)
+			}
+
+			// A successful GitHub check still leaves the downstream bundle retry waiting.
+			for _, job := range milestones[0] {
+				if job != "retag-fact" {
+					scoped = append(scoped, buildCheck(job, "completed", "success"))
+				}
+			}
+			scoped = append(scoped, buildCheck("operator-bundle-on-push", "completed", "failure"))
+			plan := planRetries("stackrox/stackrox", scoped, nil)
+			if len(plan.jobs) != 0 || !slices.Contains(plan.messages, "Milestone 1 needs PipelineRun verification for retag-fact.") {
+				t.Fatalf("unexpected retry plan: %+v", plan)
+			}
+		})
+	}
+}
+
 func TestStrictTagAssessmentExcludesDeveloperConformaFromIdentity(t *testing.T) {
 	const sha = "5c3cdb95be54e2b015f78e6cb5ff9198508373cd"
 	const tag = "0.2.18"

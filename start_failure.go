@@ -121,12 +121,7 @@ func pipelineRunStartFailure(check checkRun) *StartFailure {
 }
 
 func (check checkRun) matchesPRStartFailure(result Result) bool {
-	if check.ID <= 0 ||
-		result.prID <= 0 || result.prHeadRef == "" || check.HeadSHA != result.SHA || len(check.PullRequests) != 1 {
-		return false
-	}
-	pr := check.PullRequests[0]
-	if pr.ID != result.prID || pr.Number != result.prNumber || pr.Head.SHA != result.SHA || pr.Head.Ref != result.prHeadRef {
+	if !check.matchesSinglePR(result) {
 		return false
 	}
 	if check.startFailure.Category.requiresPRTrigger() {
@@ -142,6 +137,16 @@ func (check checkRun) matchesPRStartFailure(result Result) bool {
 		}
 	}
 	return false
+}
+
+// matchesSinglePR requires an unambiguous GitHub association with the current PR head.
+func (check checkRun) matchesSinglePR(result Result) bool {
+	if check.ID <= 0 ||
+		result.prID <= 0 || result.prHeadRef == "" || check.HeadSHA != result.SHA || len(check.PullRequests) != 1 {
+		return false
+	}
+	pr := check.PullRequests[0]
+	return pr.ID == result.prID && pr.Number == result.prNumber && pr.Head.SHA == result.SHA && pr.Head.Ref == result.prHeadRef
 }
 
 func (check checkRun) isPRStartFailure() bool {

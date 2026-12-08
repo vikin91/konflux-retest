@@ -99,7 +99,7 @@ func planRetries(repo string, checks []checkRun, unavailable map[string]string) 
 		switch {
 		case prefixed && knownJob(name, stages):
 			jobs[name] = check
-			plan.hasScopedBuild = plan.hasScopedBuild || check.identityKnown || check.isPRStartFailure()
+			plan.hasScopedBuild = plan.hasScopedBuild || check.identityKnown || check.githubSuccess || check.isPRStartFailure()
 		case prefixed && policyCheck.MatchString(name):
 			if check.Status == "completed" && check.Conclusion != "success" && check.Conclusion != "skipped" {
 				plan.messages = append(plan.messages, fmt.Sprintf("policy check %q is %s; inspect its findings or upstream build failure; no policy retry emitted.", name, check.Conclusion))
@@ -114,7 +114,7 @@ func planRetries(repo string, checks []checkRun, unavailable map[string]string) 
 	if check, exists := jobs["checks"]; exists {
 		if retryable(check) {
 			plan.jobs = append(plan.jobs, "checks")
-		} else if !passed(check) {
+		} else if !passed(check) && !check.githubSuccess {
 			plan.messages = append(plan.messages, "independent checks: "+checkState(check)+"; no retry emitted.")
 		}
 	}
@@ -128,7 +128,7 @@ func planRetries(repo string, checks []checkRun, unavailable map[string]string) 
 			plan.messages = append(plan.messages, "later milestones withheld because an unknown Konflux check has not succeeded.")
 			break
 		}
-		var retry, blocked []string
+		var retry, blocked, unverified []string
 		for _, name := range names {
 			check, exists := jobs[name]
 			switch {
@@ -138,6 +138,8 @@ func planRetries(repo string, checks []checkRun, unavailable map[string]string) 
 				plan.missingJobs = append(plan.missingJobs, name)
 				blocked = append(blocked, name+" (missing)")
 			case passed(check):
+			case check.githubSuccess:
+				unverified = append(unverified, name)
 			case retryable(check):
 				if reason := unavailable[name]; reason != "" {
 					blocked = append(blocked, name+" (input unavailable)")
@@ -149,7 +151,7 @@ func planRetries(repo string, checks []checkRun, unavailable map[string]string) 
 				blocked = append(blocked, name+" ("+checkState(check)+")")
 			}
 		}
-		if len(retry) == 0 && len(blocked) == 0 {
+		if len(retry) == 0 && len(blocked) == 0 && len(unverified) == 0 {
 			continue
 		}
 		if len(retry) > 0 {
@@ -158,6 +160,12 @@ func planRetries(repo string, checks []checkRun, unavailable map[string]string) 
 		if len(blocked) > 0 {
 			plan.noRetryAction = fmt.Sprintf("Wait: %s.", strings.Join(blocked, ", "))
 			plan.messages = append(plan.messages, fmt.Sprintf("Milestone %d is not ready: %s.", phase+1, strings.Join(blocked, ", ")))
+		}
+		if len(unverified) > 0 {
+			if len(blocked) == 0 {
+				plan.noRetryAction = "Wait: Waiting for verified PipelineRuns."
+			}
+			plan.messages = append(plan.messages, fmt.Sprintf("Milestone %d needs PipelineRun verification for %s.", phase+1, strings.Join(unverified, ", ")))
 		}
 		break
 	}
@@ -185,7 +193,7 @@ func isKonflux(check checkRun) bool {
 }
 
 func passed(check checkRun) bool {
-	return check.startFailure == nil && check.Status == "completed" && check.Conclusion == "success"
+	return check.startFailure == nil && !check.githubSuccess && check.Status == "completed" && check.Conclusion == "success"
 }
 
 func retryable(check checkRun) bool {

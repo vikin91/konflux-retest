@@ -43,6 +43,7 @@ type (
 	}
 	checkRun struct {
 		identityKnown         bool
+		githubSuccess         bool
 		imageURL, imageDigest string
 		ID                    int64     `json:"id"`
 		HeadSHA               string    `json:"head_sha"`

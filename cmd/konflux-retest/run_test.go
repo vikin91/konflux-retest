@@ -127,6 +127,46 @@ func TestRunContinuesAfterLookupFailure(t *testing.T) {
 	}
 }
 
+func TestRunReportsGitHubSuccessWhenPipelineRunsAreUnavailable(t *testing.T) {
+	t.Setenv("GH_TOKEN", "test-token")
+	const repo = "/repos/stackrox/stackrox"
+	const association = `"head_sha":"head","pull_requests":[{"id":123,"number":42,"head":{"sha":"head","ref":"topic"}}]`
+	check := func(id int, job string) string {
+		return fmt.Sprintf(`{"id":%d,"app":{"id":296509},"name":"Red Hat Konflux / %s","details_url":"https://konflux-ui.apps.example.openshiftapps.com/ns/builds/pipelinerun/%s","status":"completed","conclusion":"success",%s}`, id, job, job, association)
+	}
+	config := konfluxretest.Config{
+		KonfluxToken: fixtureKonfluxToken,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status, body := http.StatusOK, ""
+			switch r.URL.Path {
+			case repo + "/pulls/42":
+				body = `{"id":123,"state":"open","head":{"sha":"head","ref":"topic"}}`
+			case repo + "/commits/head/check-runs":
+				body = `{"check_runs":[` + check(1, "retag-fact") + "," + check(2, "retag-scanner") + `]}`
+			case "/apis/tekton.dev/v1/namespaces/builds/pipelineruns/retag-fact", "/apis/tekton.dev/v1/namespaces/builds/pipelineruns/retag-scanner":
+				status = http.StatusNotFound
+			case "/apis/results.tekton.dev/v1alpha2/parents/builds/results/-/records":
+				status = http.StatusServiceUnavailable
+			case repo + "/git/trees/head":
+				body = `{"tree":[{"path":"README.md","type":"blob"}]}`
+			default:
+				t.Errorf("unexpected request: %s", r.URL)
+				status = http.StatusBadRequest
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})},
+	}
+	var out, diagnostics strings.Builder
+	code := run(t.Context(), []string{"--repo", "stackrox", "--prs", "42"}, &out, &diagnostics, config)
+	got := out.String()
+	if code != 0 || diagnostics.Len() != 0 ||
+		!strings.Contains(got, "GitHub checks passed: retag-fact, retag-scanner.") ||
+		strings.Count(got, "Milestone 1 needs PipelineRun verification for retag-fact, retag-scanner.") != 1 ||
+		strings.Contains(got, "identity unknown") || strings.Contains(got, "HTTP 503") || strings.Contains(got, "/konflux-retest") {
+		t.Fatalf("code=%d stderr=%q stdout=%q", code, diagnostics.String(), got)
+	}
+}
+
 func TestRunCollectorPR(t *testing.T) {
 	t.Setenv("GH_TOKEN", "test-token")
 	transport := http.DefaultTransport
